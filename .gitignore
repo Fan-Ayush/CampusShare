@@ -11,7 +11,21 @@ node_modules
 dist
 dist-ssr
 *.local
+
+# Environment / secrets
 .env
+.env.*
+!.env.example
+
+# Python / backend
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Uploaded resource files (stored on disk, not in version control)
+backend/uploads/
 
 # Editor directories and files
 .vscode/*

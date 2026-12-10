@@ -4,7 +4,6 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from uuid import UUID
 
 import jwt
 from fastapi import Depends, HTTPException, Request, Response, status
@@ -51,7 +50,7 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: UUID, account_type: str) -> str:
+def create_access_token(user_id: int, account_type: str) -> str:
     """Create a signed JWT for the given user."""
     now = datetime.now(timezone.utc)
     payload = {
@@ -103,7 +102,7 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
 
     try:
         payload = decode_access_token(token)
-        user_id = UUID(str(payload.get("sub")))
+        user_id = int(str(payload.get("sub")))
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

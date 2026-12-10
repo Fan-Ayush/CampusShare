@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, type ComponentProps, useEffect, useState } from 'react';
+import { FormEvent, ReactNode, type ComponentProps, createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   BarChart3,
@@ -34,12 +34,17 @@ import {
 } from 'lucide-react';
 import { BrowserRouter, Link, NavLink, Outlet, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
+  createResource,
+  deleteResource,
+  getCurrentUser,
   getProfile,
   getProfiles,
   getResource,
   getResources,
   login,
+  logout,
   register,
+  resourceDownloadUrl,
   type Profile,
   type Resource,
   type ResourceType,
@@ -57,27 +62,87 @@ const resourceCategories: Array<{ label: ResourceType; icon: typeof FileText; to
   { label: 'Educational Website Links', icon: Globe2, tone: 'slate' },
 ];
 
+type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated';
+
+interface AuthContextValue {
+  user: Profile | null;
+  status: AuthStatus;
+  signIn: (payload: { identifier: string; password: string }) => Promise<void>;
+  signUp: (payload: Record<string, string>) => Promise<void>;
+  signOut: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+
+function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<Profile | null>(null);
+  const [status, setStatus] = useState<AuthStatus>('loading');
+
+  // Restore the session on load: /api/auth/me succeeds while the Bearer token or
+  // the httpOnly cookie is still valid, and returns 401 when it is missing/expired.
+  useEffect(() => {
+    let active = true;
+    getCurrentUser()
+      .then((profile) => { if (active) { setUser(profile); setStatus('authenticated'); } })
+      .catch(() => { if (active) { setUser(null); setStatus('unauthenticated'); } });
+    return () => { active = false; };
+  }, []);
+
+  const signIn = useCallback(async (payload: { identifier: string; password: string }) => {
+    const result = await login(payload);
+    setUser(result.user);
+    setStatus('authenticated');
+  }, []);
+
+  const signUp = useCallback(async (payload: Record<string, string>) => {
+    const result = await register(payload);
+    setUser(result.user);
+    setStatus('authenticated');
+  }, []);
+
+  const signOut = useCallback(async () => {
+    try {
+      await logout();
+    } finally {
+      setUser(null);
+      setStatus('unauthenticated');
+    }
+  }, []);
+
+  return <AuthContext.Provider value={{ user, status, signIn, signUp, signOut }}>{children}</AuthContext.Provider>;
+}
+
+function useAuth(): AuthContextValue {
+  const context = useContext(AuthContext);
+  if (!context) {
+    throw new Error('useAuth must be used inside an AuthProvider.');
+  }
+  return context;
+}
+
 function App() {
   return (
-    <BrowserRouter>
-      <div className="app-shell">
-        <Routes>
-        <Route element={<SiteLayout />}>
-          <Route path="/" element={<HomePage />} />
-          <Route path="/resources" element={<ResourcesPage />} />
-          <Route path="/resources/:id" element={<ResourceDetailsPage />} />
-          <Route path="/people" element={<PeoplePage />} />
-          <Route path="/profile/:username" element={<ProfilePage />} />
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="/register" element={<RegisterPage />} />
-          <Route path="/dashboard" element={<DashboardPage />} />
-          <Route path="/upload" element={<UploadPage />} />
-          <Route path="/admin" element={<AdminPage />} />
-          <Route path="*" element={<NotFoundPage />} />
-        </Route>
-        </Routes>
-      </div>
-    </BrowserRouter>
+    <AuthProvider>
+      <BrowserRouter>
+        <div className="app-shell">
+          <Routes>
+          <Route element={<SiteLayout />}>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/resources" element={<ResourcesPage />} />
+            <Route path="/resources/:id" element={<ResourceDetailsPage />} />
+            <Route path="/people" element={<PeoplePage />} />
+            <Route path="/profile/:username" element={<ProfilePage />} />
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/register" element={<RegisterPage />} />
+            <Route path="/dashboard" element={<DashboardPage />} />
+            <Route path="/upload" element={<UploadPage />} />
+            <Route path="/admin" element={<AdminPage />} />
+            <Route path="*" element={<NotFoundPage />} />
+          </Route>
+          </Routes>
+        </div>
+      </BrowserRouter>
+    </AuthProvider>
   );
 }
 
@@ -322,33 +387,53 @@ function ProfilePage() {
 
 function ResourceDetailsPage() {
   const { id = '' } = useParams();
+  const navigate = useNavigate();
+  const { user } = useAuth();
   const [resource, setResource] = useState<Resource | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [deleting, setDeleting] = useState(false);
+  const [actionError, setActionError] = useState('');
   useEffect(() => { getResource(id).then((item) => { setResource(item); setStatus('ready'); }).catch(() => setStatus('error')); }, [id]);
+  async function handleDelete() {
+    if (!resource) return;
+    if (!window.confirm('Delete this resource permanently? This cannot be undone.')) return;
+    setDeleting(true);
+    setActionError('');
+    try {
+      await deleteResource(resource.id);
+      navigate('/resources');
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'We could not delete this resource.');
+      setDeleting(false);
+    }
+  }
   if (status === 'loading') return <PageFrame eyebrow="Resource details" title="Loading resource" intro="Fetching this resource from the academic library."><div className="container narrow-state"><StatePanel variant="loading" title="Loading resource" /></div></PageFrame>;
   if (status === 'error' || !resource) return <PageFrame eyebrow="Resource details" title="Resource unavailable" intro="This resource could not be loaded from the connected backend."><div className="container narrow-state"><StatePanel variant="error" title="We couldn't load this resource" copy="The resource may not exist yet, or the FastAPI service may not be connected." action={<Link to="/resources" className="button button-outline">Back to resources</Link>} /></div></PageFrame>;
-  return <PageFrame eyebrow={resource.resource_type} title={resource.title} intro={resource.description || 'Academic material shared with the CampusShare community.'}><div className="container detail-resource"><div className="detail-resource-meta"><span>{resource.subject || 'Subject not listed'}</span><span>{resource.college_name || 'College not listed'}</span><span>{resource.branch_name || 'Branch not listed'}</span>{resource.semester && <span>{resource.semester}</span>}</div><div className="detail-resource-actions">{resource.external_url ? <a className="button button-primary" href={resource.external_url} target="_blank" rel="noreferrer">Open external resource <ExternalLink size={16} /></a> : <button className="button button-primary"><Download size={16} /> Download resource</button>}<Link to="/resources" className="button button-outline">Back to library</Link></div><div className="detail-resource-note"><ShieldCheck size={17} /><span>Public materials are available to visitors without an account.</span></div></div></PageFrame>;
+  const canManage = !!user && (resource.uploader_username === user.username || user.account_type === 'Admin');
+  return <PageFrame eyebrow={resource.resource_type} title={resource.title} intro={resource.description || 'Academic material shared with the CampusShare community.'}><div className="container detail-resource"><div className="detail-resource-meta"><span>{resource.subject || 'Subject not listed'}</span><span>{resource.college_name || 'College not listed'}</span><span>{resource.branch_name || 'Branch not listed'}</span>{resource.semester && <span>{resource.semester}</span>}</div><div className="detail-resource-actions">{resource.external_url ? <a className="button button-primary" href={resource.external_url} target="_blank" rel="noreferrer">Open external resource <ExternalLink size={16} /></a> : <a className="button button-primary" href={resourceDownloadUrl(resource.id)}><Download size={16} /> Download resource</a>}{canManage && <button type="button" className="button button-outline" onClick={handleDelete} disabled={deleting}>{deleting ? <Loader2 className="spin" size={16} /> : null} {deleting ? 'Deleting...' : 'Delete resource'}</button>}<Link to="/resources" className="button button-outline">Back to library</Link></div>{actionError && <FormMessage>{actionError}</FormMessage>}<div className="detail-resource-note"><ShieldCheck size={17} /><span>Public materials are available to visitors without an account.</span></div></div></PageFrame>;
 }
 
 function LoginPage() {
   const navigate = useNavigate();
+  const { signIn } = useAuth();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
   const [message, setMessage] = useState('');
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); setStatus('loading'); setMessage(''); try { await login({ identifier, password }); navigate('/dashboard'); } catch (error) { setStatus('error'); setMessage(error instanceof Error ? error.message : 'We could not sign you in.'); } }
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); setStatus('loading'); setMessage(''); try { await signIn({ identifier, password }); navigate('/dashboard'); } catch (error) { setStatus('error'); setMessage(error instanceof Error ? error.message : 'We could not sign you in.'); } }
   return <AuthLayout eyebrow="Welcome back" title="Keep your learning moving." copy="Sign in to manage your profile, share resources, and return to your academic workspace."><form className="auth-form" onSubmit={handleSubmit}><FormField label="Email or username" value={identifier} onChange={setIdentifier} placeholder="you@campus.edu" required /><div className="form-field"><label htmlFor="password">Password</label><div className="password-field"><input id="password" type={showPassword ? 'text' : 'password'} value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Enter your password" required /><button type="button" onClick={() => setShowPassword((show) => !show)}>{showPassword ? 'Hide' : 'Show'}</button></div></div><label className="check-row"><input type="checkbox" /> <span>Keep me signed in</span></label>{message && <FormMessage>{message}</FormMessage>}<button className="button button-primary button-full" disabled={status === 'loading'}>{status === 'loading' ? <Loader2 className="spin" size={17} /> : <LogIn size={17} />} {status === 'loading' ? 'Signing in...' : 'Sign in'}</button><p className="auth-switch">New to CampusShare? <Link to="/register">Create an account</Link></p></form></AuthLayout>;
 }
 
 function RegisterPage() {
   const navigate = useNavigate();
+  const { signUp } = useAuth();
   const [role, setRole] = useState<'Student' | 'Teacher'>('Student');
   const [form, setForm] = useState({ email: '', display_name: '', username: '', password: '', confirm_password: '', college_name: '', branch_name: '', semester: '' });
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
   const [message, setMessage] = useState('');
   function updateField(field: keyof typeof form, value: string) { setForm((current) => ({ ...current, [field]: value })); }
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); if (form.password !== form.confirm_password) { setStatus('error'); setMessage('Passwords do not match.'); return; } setStatus('loading'); setMessage(''); try { await register({ ...form, account_type: role }); navigate('/dashboard'); } catch (error) { setStatus('error'); setMessage(error instanceof Error ? error.message : 'We could not create your account.'); } }
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); if (form.password !== form.confirm_password) { setStatus('error'); setMessage('Passwords do not match.'); return; } setStatus('loading'); setMessage(''); try { await signUp({ ...form, account_type: role }); navigate('/dashboard'); } catch (error) { setStatus('error'); setMessage(error instanceof Error ? error.message : 'We could not create your account.'); } }
   return <AuthLayout eyebrow="Join the community" title="Make your knowledge easier to find." copy="Create a focused academic profile for your campus. You can add a bio and profile picture later."><form className="auth-form register-form" onSubmit={handleSubmit}><div className="role-toggle"><button type="button" className={role === 'Student' ? 'active' : ''} onClick={() => setRole('Student')}><GraduationCap size={17} /> Student</button><button type="button" className={role === 'Teacher' ? 'active' : ''} onClick={() => setRole('Teacher')}><BriefcaseBusiness size={17} /> Teacher</button></div><div className="form-grid"><FormField label="Display name" value={form.display_name} onChange={(value) => updateField('display_name', value)} placeholder="Your name" required /><FormField label="Username" value={form.username} onChange={(value) => updateField('username', value)} placeholder="your-username" required /><FormField label="Email address" value={form.email} onChange={(value) => updateField('email', value)} placeholder="you@campus.edu" type="email" required /><FormField label="College name" value={form.college_name} onChange={(value) => updateField('college_name', value)} placeholder="Your college" required /><FormField label="Branch name" value={form.branch_name} onChange={(value) => updateField('branch_name', value)} placeholder="Computer Science" required /><FormField label="Password" value={form.password} onChange={(value) => updateField('password', value)} placeholder="Create a password" type="password" required /><FormField label="Confirm password" value={form.confirm_password} onChange={(value) => updateField('confirm_password', value)} placeholder="Repeat your password" type="password" required />{role === 'Student' && <div className="form-field"><label htmlFor="semester">Semester</label><select id="semester" value={form.semester} onChange={(event) => updateField('semester', event.target.value)} required><option value="">Select semester</option>{Array.from({ length: 8 }, (_, index) => <option value={`Semester ${index + 1}`} key={index}>Semester {index + 1}</option>)}</select></div>}</div>{message && <FormMessage>{message}</FormMessage>}<button className="button button-primary button-full" disabled={status === 'loading'}>{status === 'loading' ? <Loader2 className="spin" size={17} /> : <ArrowRight size={17} />} {status === 'loading' ? 'Creating account...' : 'Create account'}</button><p className="form-disclaimer">By continuing, you agree to use CampusShare for genuine academic sharing.</p><p className="auth-switch">Already have an account? <Link to="/login">Sign in</Link></p></form></AuthLayout>;
 }
 
@@ -363,13 +448,50 @@ function AuthLayout({ eyebrow, title, copy, children }: { eyebrow: string; title
 }
 
 function DashboardPage() {
-  return <PageFrame eyebrow="Your workspace" title="Your academic dashboard." intro="A private place to manage your profile and shared materials." actions={<Link to="/upload" className="button button-primary">Upload resource <Upload size={17} /></Link>}><div className="container protected-layout"><StatePanel variant="error" title="Sign in to open your dashboard" copy="Your dashboard will show real profile details, uploaded materials, and account actions after the FastAPI authentication service is connected." action={<Link to="/login" className="button button-primary">Sign in <LogIn size={16} /></Link>} /><div className="dashboard-preview-grid"><div className="preview-card"><UserRound size={19} /><span>Profile summary</span><small>Available after sign in</small></div><div className="preview-card"><BookOpen size={19} /><span>My uploaded materials</span><small>Available after sign in</small></div><div className="preview-card"><Settings size={19} /><span>Account settings</span><small>Available after sign in</small></div></div></div></PageFrame>;
+  const navigate = useNavigate();
+  const { user, status, signOut } = useAuth();
+  const actions = <Link to="/upload" className="button button-primary">Upload resource <Upload size={17} /></Link>;
+
+  async function handleSignOut() { await signOut(); navigate('/login'); }
+
+  if (status === 'loading') {
+    return <PageFrame eyebrow="Your workspace" title="Your academic dashboard." intro="A private place to manage your profile and shared materials." actions={actions}><div className="container protected-layout"><StatePanel variant="loading" title="Loading your dashboard" copy="Checking your session with the CampusShare service." /></div></PageFrame>;
+  }
+
+  if (status !== 'authenticated' || !user) {
+    return <PageFrame eyebrow="Your workspace" title="Your academic dashboard." intro="A private place to manage your profile and shared materials." actions={actions}><div className="container protected-layout"><StatePanel variant="error" title="Sign in to open your dashboard" copy="Your dashboard will show your profile details, uploaded materials, and account actions once you are signed in." action={<Link to="/login" className="button button-primary">Sign in <LogIn size={16} /></Link>} /><div className="dashboard-preview-grid"><div className="preview-card"><UserRound size={19} /><span>Profile summary</span><small>Available after sign in</small></div><div className="preview-card"><BookOpen size={19} /><span>My uploaded materials</span><small>Available after sign in</small></div><div className="preview-card"><Settings size={19} /><span>Account settings</span><small>Available after sign in</small></div></div></div></PageFrame>;
+  }
+
+  return <PageFrame eyebrow="Your workspace" title="Your academic dashboard." intro="A private place to manage your profile and shared materials." actions={actions}><div className="container protected-layout"><div className="dashboard-preview-grid"><div className="preview-card"><UserRound size={19} /><span>{user.display_name}</span><small>@{user.username} · {user.account_type}</small></div><div className="preview-card"><GraduationCap size={19} /><span>{user.college_name || 'College not listed'}</span><small>{user.branch_name || 'Branch not listed'}</small></div><div className="preview-card"><BookOpen size={19} /><span>{user.semester || 'Semester not listed'}</span><small>{user.bio || 'No bio added yet'}</small></div></div><div className="state-action"><button type="button" className="button button-outline" onClick={handleSignOut}>Sign out <LogIn size={16} /></button></div></div></PageFrame>;
 }
 
 function UploadPage() {
+  const navigate = useNavigate();
+  const { user } = useAuth();
+  const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
   const [message, setMessage] = useState('');
-  function handleSubmit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); setMessage('Uploading requires a signed-in account and a connected backend. No file was uploaded.'); }
-  return <PageFrame eyebrow="Share knowledge" title="Upload an academic resource." intro="Give your notes, papers, links, and study materials a useful second life." actions={<Link to="/resources" className="button button-outline">Browse resources <Search size={17} /></Link>}><div className="container upload-layout"><form className="upload-form" onSubmit={handleSubmit}><div className="form-grid"><FormField label="Resource title" value="" onChange={() => undefined} placeholder="e.g. Data Structures revision notes" required /><FormField label="Subject" value="" onChange={() => undefined} placeholder="e.g. Data Structures" required /><FormField label="College name" value="" onChange={() => undefined} placeholder="Your college" required /><FormField label="Branch name" value="" onChange={() => undefined} placeholder="Computer Science" required /><div className="form-field"><label>Semester</label><select defaultValue=""><option value="">Select semester</option>{Array.from({ length: 8 }, (_, index) => <option key={index}>Semester {index + 1}</option>)}</select></div><div className="form-field"><label>Resource type</label><select defaultValue=""><option value="">Select category</option>{resourceCategories.map((category) => <option key={category.label}>{category.label}</option>)}</select></div></div><div className="form-field"><label>Description</label><textarea placeholder="Add context that will help someone decide if this resource is right for them." rows={5} /></div><div className="upload-dropzone"><Upload size={22} /><strong>Drop a file here or choose one</strong><span>PDF, PPT, PPTX, DOC, or DOCX · Max 25 MB</span><button type="button" className="button button-outline">Choose file</button></div>{message && <FormMessage>{message}</FormMessage>}<button className="button button-primary">Save resource <ArrowRight size={16} /></button></form><aside className="upload-aside"><div className="aside-icon"><ShieldCheck size={20} /></div><h3>Share with care</h3><p>Only authenticated students and teachers can upload. Your backend will validate ownership, file type, size, and access permissions.</p><div className="aside-rule" /><span><CheckCircle2 size={15} /> Public by default</span><span><CheckCircle2 size={15} /> External links supported</span><span><CheckCircle2 size={15} /> You can edit or remove later</span></aside></div></PageFrame>;
+  const [form, setForm] = useState({ title: '', subject: '', college_name: '', branch_name: '', semester: '', resource_type: '', description: '' });
+  const [file, setFile] = useState<File | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  function updateField(field: keyof typeof form, value: string) { setForm((current) => ({ ...current, [field]: value })); }
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setMessage('');
+    if (!user) { setStatus('error'); setMessage('Sign in to upload a resource.'); return; }
+    if (!form.resource_type) { setStatus('error'); setMessage('Select a resource type.'); return; }
+    if (!file) { setStatus('error'); setMessage('Choose a file to upload.'); return; }
+    setStatus('loading');
+    try {
+      const created = await createResource({ ...form, resource_type: form.resource_type as ResourceType, file });
+      setStatus('idle');
+      navigate(`/resources/${created.id}`);
+    } catch (error) {
+      setStatus('error');
+      setMessage(error instanceof Error ? error.message : 'We could not upload this resource.');
+    }
+  }
+  return <PageFrame eyebrow="Share knowledge" title="Upload an academic resource." intro="Give your notes, papers, links, and study materials a useful second life." actions={<Link to="/resources" className="button button-outline">Browse resources <Search size={17} /></Link>}><div className="container upload-layout"><form className="upload-form" onSubmit={handleSubmit}><div className="form-grid"><FormField label="Resource title" value={form.title} onChange={(value) => updateField('title', value)} placeholder="e.g. Data Structures revision notes" required /><FormField label="Subject" value={form.subject} onChange={(value) => updateField('subject', value)} placeholder="e.g. Data Structures" required /><FormField label="College name" value={form.college_name} onChange={(value) => updateField('college_name', value)} placeholder="Your college" required /><FormField label="Branch name" value={form.branch_name} onChange={(value) => updateField('branch_name', value)} placeholder="Computer Science" required /><div className="form-field"><label>Semester</label><select value={form.semester} onChange={(event) => updateField('semester', event.target.value)}><option value="">Select semester</option>{Array.from({ length: 8 }, (_, index) => <option key={index}>Semester {index + 1}</option>)}</select></div><div className="form-field"><label>Resource type</label><select value={form.resource_type} onChange={(event) => updateField('resource_type', event.target.value)}><option value="">Select category</option>{resourceCategories.map((category) => <option key={category.label}>{category.label}</option>)}</select></div></div><div className="form-field"><label>Description</label><textarea value={form.description} onChange={(event) => updateField('description', event.target.value)} placeholder="Add context that will help someone decide if this resource is right for them." rows={5} /></div><div className={`upload-dropzone${dragging ? ' is-dragging' : ''}`} onClick={() => fileInputRef.current?.click()} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragEnter={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); setFile(event.dataTransfer.files?.[0] ?? null); }}><Upload size={22} /><strong>{file ? file.name : 'Drop a file here or choose one'}</strong><span>{file ? `${(file.size / 1048576).toFixed(2)} MB · click to replace` : 'PDF, DOC, DOCX, PPT, PPTX, XLS, XLSX, or TXT · Max 25 MB'}</span><button type="button" className="button button-outline" onClick={(event) => { event.stopPropagation(); fileInputRef.current?.click(); }}>Choose file</button><input ref={fileInputRef} type="file" hidden accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt" onChange={(event) => setFile(event.target.files?.[0] ?? null)} /></div>{message && <FormMessage>{message}</FormMessage>}<button className="button button-primary" disabled={status === 'loading'}>{status === 'loading' ? <Loader2 className="spin" size={17} /> : <ArrowRight size={16} />} {status === 'loading' ? 'Saving...' : 'Save resource'}</button></form><aside className="upload-aside"><div className="aside-icon"><ShieldCheck size={20} /></div><h3>Share with care</h3><p>Only authenticated students and teachers can upload. Your backend will validate ownership, file type, size, and access permissions.</p><div className="aside-rule" /><span><CheckCircle2 size={15} /> Public by default</span><span><CheckCircle2 size={15} /> External links supported</span><span><CheckCircle2 size={15} /> You can edit or remove later</span></aside></div></PageFrame>;
 }
 
 function AdminPage() {
